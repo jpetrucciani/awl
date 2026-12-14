@@ -21,6 +21,8 @@ pub enum AwlError {
     MissingDependency { message: String },
     #[error("dry run: {message}")]
     DryRun { message: String },
+    #[error("broken pipe")]
+    BrokenPipe,
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
     #[error("json error: {0}")]
@@ -36,7 +38,7 @@ pub enum AwlError {
 impl AwlError {
     pub fn exit_code(&self) -> u8 {
         match self {
-            AwlError::DryRun { .. } => 0,
+            AwlError::DryRun { .. } | AwlError::BrokenPipe => 0,
             AwlError::Usage { .. } => 2,
             AwlError::Authentication { .. } => 3,
             AwlError::Authorization { .. } => 4,
@@ -54,7 +56,17 @@ impl AwlError {
 
     /// True when stdout was closed by the reader (for example `awl ... | head`).
     pub fn is_broken_pipe(&self) -> bool {
-        matches!(self, AwlError::Io(error) if error.kind() == std::io::ErrorKind::BrokenPipe)
+        matches!(self, AwlError::BrokenPipe)
+    }
+
+    /// Convert a stdout I/O error, mapping `BrokenPipe` to `AwlError::BrokenPipe`
+    /// so broken pipes on other handles (child stdin, sockets) remain real errors.
+    pub fn stdout_io(error: std::io::Error) -> Self {
+        if error.kind() == std::io::ErrorKind::BrokenPipe {
+            Self::BrokenPipe
+        } else {
+            Self::Io(error)
+        }
     }
 
     /// Wrap a non-request error (builders, byte streams, presigning config).
@@ -85,37 +97,47 @@ impl AwlError {
             Some(detail) if !detail.is_empty() => format!("{code}: {detail}"),
             _ => code.clone(),
         };
-        match code.as_str() {
-            "DryRunOperation" => Self::DryRun { message },
-            "AccessDenied"
-            | "AccessDeniedException"
-            | "AuthorizationError"
-            | "Forbidden"
-            | "UnauthorizedOperation" => Self::Authorization { message },
-            "ExpiredToken"
-            | "ExpiredTokenException"
-            | "InvalidAccessKeyId"
-            | "InvalidClientTokenId"
-            | "InvalidToken"
-            | "SignatureDoesNotMatch"
-            | "UnrecognizedClientException" => Self::Authentication { message },
-            "Throttling"
-            | "ThrottlingException"
-            | "TooManyRequestsException"
-            | "RequestLimitExceeded"
-            | "SlowDown"
-            | "ProvisionedThroughputExceededException" => Self::Throttled { message },
-            code if code == "NotFound"
-                || code.starts_with("NoSuch")
-                || code.ends_with("NotFound")
-                || code.ends_with("NotFoundException")
-                || code.contains("NonExistent")
-                || code.ends_with("DoesNotExist") =>
-            {
-                Self::NotFound { message }
-            }
-            _ => Self::Aws { message },
+        classify_code(&code, message)
+    }
+}
+
+fn classify_code(code: &str, message: String) -> AwlError {
+    match code {
+        "DryRunOperation" => AwlError::DryRun { message },
+        "AccessDenied"
+        | "AccessDeniedException"
+        | "AuthorizationError"
+        | "Forbidden"
+        | "UnauthorizedException"
+        | "UnauthorizedOperation" => AwlError::Authorization { message },
+        "ExpiredToken"
+        | "ExpiredTokenException"
+        | "InvalidAccessKeyId"
+        | "InvalidClientTokenId"
+        | "InvalidSignatureException"
+        | "InvalidToken"
+        | "SignatureDoesNotMatch"
+        | "UnrecognizedClientException" => AwlError::Authentication { message },
+        "Throttling"
+        | "ThrottledException"
+        | "ThrottlingException"
+        | "TooManyRequests"
+        | "TooManyRequestsException"
+        | "RequestLimitExceeded"
+        | "RequestThrottled"
+        | "RequestThrottledException"
+        | "SlowDown"
+        | "ProvisionedThroughputExceededException" => AwlError::Throttled { message },
+        code if code == "NotFound"
+            || code.starts_with("NoSuch")
+            || code.ends_with("NotFound")
+            || code.ends_with("NotFoundException")
+            || code.contains("NonExistent")
+            || code.ends_with("DoesNotExist") =>
+        {
+            AwlError::NotFound { message }
         }
+        _ => AwlError::Aws { message },
     }
 }
 
@@ -131,4 +153,42 @@ fn error_chain(error: &dyn std::error::Error) -> String {
         source = error.source();
     }
     parts.join(": ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AwlError, classify_code};
+
+    #[test]
+    fn non_stdout_broken_pipe_is_not_treated_as_success() {
+        let io_err = AwlError::Io(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "child stdin closed",
+        ));
+        assert!(!io_err.is_broken_pipe());
+        assert_eq!(io_err.exit_code(), 1);
+
+        let stdout_err = AwlError::stdout_io(std::io::Error::new(
+            std::io::ErrorKind::BrokenPipe,
+            "stdout closed",
+        ));
+        assert!(stdout_err.is_broken_pipe());
+        assert_eq!(stdout_err.exit_code(), 0);
+    }
+
+    #[test]
+    fn error_code_classification_covers_throttling_and_auth() {
+        assert_eq!(
+            classify_code("RequestThrottled", "throttled".to_owned()).exit_code(),
+            7
+        );
+        assert_eq!(
+            classify_code("InvalidSignatureException", "bad sig".to_owned()).exit_code(),
+            3
+        );
+        assert_eq!(
+            classify_code("UnauthorizedException", "denied".to_owned()).exit_code(),
+            4
+        );
+    }
 }

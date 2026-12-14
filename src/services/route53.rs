@@ -93,6 +93,9 @@ async fn record_sets(
             return Ok(out);
         }
         start_name = response.next_record_name().map(str::to_owned);
+        if start_name.is_none() {
+            return Ok(out);
+        }
         start_type = response.next_record_type().cloned();
         start_identifier = response.next_record_identifier().map(str::to_owned);
     }
@@ -180,11 +183,7 @@ async fn resolve_zone_id(client: &aws_sdk_route53::Client, zone: &str) -> Result
     }
 
     let wanted = ensure_trailing_dot(zone);
-    let matches = hosted_zones(client)
-        .await?
-        .into_iter()
-        .filter(|candidate| same_name(candidate.name(), &wanted))
-        .collect::<Vec<_>>();
+    let matches = hosted_zones_by_name(client, &wanted).await?;
     match matches.as_slice() {
         [only] => Ok(clean_zone_id(only.id()).to_owned()),
         [] => Err(AwlError::NotFound {
@@ -209,6 +208,40 @@ async fn resolve_zone_id(client: &aws_sdk_route53::Client, zone: &str) -> Result
     }
 }
 
+async fn hosted_zones_by_name(
+    client: &aws_sdk_route53::Client,
+    wanted: &str,
+) -> Result<Vec<aws_sdk_route53::types::HostedZone>> {
+    let mut matches = Vec::new();
+    let mut dns_name = Some(wanted.to_owned());
+    let mut hosted_zone_id = None;
+    loop {
+        let response = client
+            .list_hosted_zones_by_name()
+            .set_dns_name(dns_name.take())
+            .set_hosted_zone_id(hosted_zone_id.take())
+            .send()
+            .await
+            .map_err(AwlError::sdk)?;
+        for candidate in response.hosted_zones() {
+            if same_name(candidate.name(), wanted) {
+                matches.push(candidate.clone());
+            } else {
+                // Results are ordered by domain name, so all matching zones have been seen.
+                return Ok(matches);
+            }
+        }
+        if !response.is_truncated() {
+            return Ok(matches);
+        }
+        dns_name = response.next_dns_name().map(str::to_owned);
+        hosted_zone_id = response.next_hosted_zone_id().map(str::to_owned);
+        if dns_name.is_none() {
+            return Ok(matches);
+        }
+    }
+}
+
 fn record_row(record: &ResourceRecordSet) -> serde_json::Value {
     serde_json::json!({
         "name": unescape_name(record.name()),
@@ -223,13 +256,35 @@ fn record_row(record: &ResourceRecordSet) -> serde_json::Value {
     })
 }
 
-/// Route53 returns lowercase names with `*` escaped as `\052`.
+/// Route53 returns lowercase names with non-alphanumeric bytes escaped as octal `\DDD`.
 fn same_name(returned: &str, wanted: &str) -> bool {
     unescape_name(returned).eq_ignore_ascii_case(wanted)
 }
 
 fn unescape_name(value: &str) -> String {
-    value.replace("\\052", "*")
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\'
+            && i + 3 < bytes.len()
+            && bytes[i + 1..i + 4]
+                .iter()
+                .all(|b| (b'0'..=b'7').contains(b))
+        {
+            let oct = (bytes[i + 1] - b'0') as u16 * 64
+                + (bytes[i + 2] - b'0') as u16 * 8
+                + (bytes[i + 3] - b'0') as u16;
+            if let Ok(byte) = u8::try_from(oct) {
+                out.push(byte);
+                i += 4;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn ensure_trailing_dot(value: &str) -> String {
@@ -242,4 +297,19 @@ fn ensure_trailing_dot(value: &str) -> String {
 
 fn clean_zone_id(value: &str) -> &str {
     value.strip_prefix("/hostedzone/").unwrap_or(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{same_name, unescape_name};
+
+    #[test]
+    fn unescape_name_decodes_route53_octal_escapes() {
+        assert_eq!(unescape_name("\\052.example.com."), "*.example.com.");
+        assert_eq!(
+            unescape_name("a\\040b\\057c.example.com."),
+            "a b/c.example.com."
+        );
+        assert!(same_name("\\052.EXAMPLE.COM.", "*.example.com."));
+    }
 }

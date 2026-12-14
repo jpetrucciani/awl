@@ -16,6 +16,7 @@ target/
 # local runtime/build output
 .awl-local/
 dist/
+tla/*_trace.jsonl
 
 # Logs
 logs

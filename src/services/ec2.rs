@@ -37,10 +37,11 @@ pub async fn run(globals: &Globals, command: &Ec2Command) -> Result<()> {
 fn types(globals: &Globals, args: &Ec2TypesArgs) -> Result<()> {
     let catalog: Ec2TypesCatalog = serde_json::from_str(EC2_TYPES_JSON)?;
     let price_region = price_region(globals, args);
+    let filter = TypeFilter::new(args);
     let mut rows = catalog
         .instances
         .iter()
-        .filter(|instance| matches_type_filters(instance, args))
+        .filter(|instance| filter.matches(instance))
         .collect::<Vec<_>>();
 
     sort_types(&mut rows, args.sort, &price_region);
@@ -155,10 +156,17 @@ async fn console(globals: &Globals, client: &aws_sdk_ec2::Client, instance_id: &
 }
 
 async fn ssh(context: &AwsContext, instance_id: &str, globals: &Globals) -> Result<()> {
+    // Check before opening an SSM session so a missing plugin does not orphan a live session.
+    let plugin =
+        find_on_path("session-manager-plugin").ok_or_else(|| AwlError::MissingDependency {
+            message: "`awl ec2 ssh` needs session-manager-plugin on PATH".to_owned(),
+        })?;
+    let ssm = context.ssm();
     let region = context.region().unwrap_or("us-east-1").to_owned();
-    // The plugin needs the same SSM endpoint the session was started against.
-    let endpoint = match context.endpoint_url() {
-        Some(endpoint) => endpoint.to_owned(),
+    // The plugin needs the same SSM endpoint the session was started against,
+    // including any per-service AWS_ENDPOINT_URL_SSM override.
+    let endpoint = match context.service_endpoint_url("SSM") {
+        Some(endpoint) => endpoint,
         None => {
             let params = Params::builder()
                 .region(region.clone())
@@ -172,8 +180,7 @@ async fn ssh(context: &AwsContext, instance_id: &str, globals: &Globals) -> Resu
                 .to_owned()
         }
     };
-    let response = context
-        .ssm()
+    let response = ssm
         .start_session()
         .target(instance_id)
         .send()
@@ -186,7 +193,7 @@ async fn ssh(context: &AwsContext, instance_id: &str, globals: &Globals) -> Resu
     })
     .to_string();
     let parameters = serde_json::json!({ "Target": instance_id }).to_string();
-    let status = Command::new("session-manager-plugin")
+    let status = match Command::new(&plugin)
         .args([
             session,
             region,
@@ -196,12 +203,20 @@ async fn ssh(context: &AwsContext, instance_id: &str, globals: &Globals) -> Resu
             endpoint,
         ])
         .status()
-        .map_err(|error| match error.kind() {
-            std::io::ErrorKind::NotFound => AwlError::MissingDependency {
-                message: "`awl ec2 ssh` needs session-manager-plugin on PATH".to_owned(),
-            },
-            _ => AwlError::Io(error),
-        })?;
+    {
+        Ok(status) => status,
+        Err(error) => {
+            if let Some(session_id) = response.session_id() {
+                let _ = ssm.terminate_session().session_id(session_id).send().await;
+            }
+            return Err(match error.kind() {
+                std::io::ErrorKind::NotFound => AwlError::MissingDependency {
+                    message: "`awl ec2 ssh` needs session-manager-plugin on PATH".to_owned(),
+                },
+                _ => AwlError::Io(error),
+            });
+        }
+    };
     if status.success() {
         Ok(())
     } else {
@@ -209,6 +224,14 @@ async fn ssh(context: &AwsContext, instance_id: &str, globals: &Globals) -> Resu
             message: format!("session-manager-plugin exited with status {status}"),
         })
     }
+}
+
+fn find_on_path(binary: &str) -> Option<std::path::PathBuf> {
+    let paths = std::env::var_os("PATH")?;
+    let name = format!("{binary}{}", std::env::consts::EXE_SUFFIX);
+    std::env::split_paths(&paths)
+        .map(|dir| dir.join(&name))
+        .find(|candidate| candidate.is_file())
 }
 
 async fn ami(globals: &Globals, client: &aws_sdk_ec2::Client, args: &Ec2AmiArgs) -> Result<()> {
@@ -321,72 +344,105 @@ struct Ec2TypeRecord {
     linux_on_demand: BTreeMap<String, f64>,
 }
 
-fn matches_type_filters(instance: &Ec2TypeRecord, args: &Ec2TypesArgs) -> bool {
-    if let Some(query) = &args.query {
-        let query = query.to_lowercase();
-        if !contains_casefold(&instance.instance_type, &query)
-            && !optional_contains_casefold(instance.family.as_deref(), &query)
-            && !optional_contains_casefold(instance.pretty_name.as_deref(), &query)
-            && !optional_contains_casefold(instance.processor.as_deref(), &query)
-        {
-            return false;
-        }
-    }
-
-    if let Some(arch) = &args.arch {
-        let arch = arch.to_lowercase();
-        if !instance
-            .arch
-            .iter()
-            .any(|candidate| candidate.to_lowercase() == arch)
-        {
-            return false;
-        }
-    }
-
-    if let Some(family) = &args.family {
-        let family = family.to_lowercase();
-        if !optional_contains_casefold(instance.family.as_deref(), &family) {
-            return false;
-        }
-    }
-
-    if args.current && instance.generation.as_deref() != Some("current") {
-        return false;
-    }
-
-    if args.gpu && instance.gpu.unwrap_or_default() <= 0.0 {
-        return false;
-    }
-
-    if let Some(min) = args.min_vcpu
-        && instance.vcpu.unwrap_or_default() < min
-    {
-        return false;
-    }
-
-    if let Some(max) = args.max_vcpu
-        && instance.vcpu.unwrap_or(u32::MAX) > max
-    {
-        return false;
-    }
-
-    if let Some(min) = args.min_memory
-        && instance.memory_gib.unwrap_or_default() < min
-    {
-        return false;
-    }
-
-    if let Some(max) = args.max_memory
-        && instance.memory_gib.unwrap_or(f64::MAX) > max
-    {
-        return false;
-    }
-
-    true
+struct TypeFilter {
+    query: Option<String>,
+    arch: Option<String>,
+    family: Option<String>,
+    current: bool,
+    gpu: bool,
+    min_vcpu: Option<u32>,
+    max_vcpu: Option<u32>,
+    min_memory: Option<f64>,
+    max_memory: Option<f64>,
 }
 
+impl TypeFilter {
+    fn new(args: &Ec2TypesArgs) -> Self {
+        Self {
+            query: args.query.as_deref().map(str::to_lowercase),
+            arch: args.arch.as_deref().map(str::to_lowercase),
+            family: args.family.as_deref().map(str::to_lowercase),
+            current: args.current,
+            gpu: args.gpu,
+            min_vcpu: args.min_vcpu,
+            max_vcpu: args.max_vcpu,
+            min_memory: args.min_memory,
+            max_memory: args.max_memory,
+        }
+    }
+
+    fn matches(&self, instance: &Ec2TypeRecord) -> bool {
+        if let Some(query) = &self.query
+            && !contains_casefold(&instance.instance_type, query)
+            && !optional_contains_casefold(instance.family.as_deref(), query)
+            && !optional_contains_casefold(instance.pretty_name.as_deref(), query)
+            && !optional_contains_casefold(instance.processor.as_deref(), query)
+        {
+            return false;
+        }
+
+        if let Some(arch) = &self.arch
+            && !instance
+                .arch
+                .iter()
+                .any(|candidate| candidate.eq_ignore_ascii_case(arch))
+        {
+            return false;
+        }
+
+        if let Some(family) = &self.family
+            && !optional_contains_casefold(instance.family.as_deref(), family)
+        {
+            return false;
+        }
+
+        if self.current && instance.generation.as_deref() != Some("current") {
+            return false;
+        }
+
+        if self.gpu && instance.gpu.unwrap_or_default() <= 0.0 {
+            return false;
+        }
+
+        if let Some(min) = self.min_vcpu
+            && instance.vcpu.unwrap_or_default() < min
+        {
+            return false;
+        }
+
+        if let Some(max) = self.max_vcpu
+            && instance.vcpu.unwrap_or(u32::MAX) > max
+        {
+            return false;
+        }
+
+        if let Some(min) = self.min_memory
+            && instance.memory_gib.unwrap_or_default() < min
+        {
+            return false;
+        }
+
+        if let Some(max) = self.max_memory
+            && instance.memory_gib.unwrap_or(f64::MAX) > max
+        {
+            return false;
+        }
+
+        true
+    }
+}
+
+/// Zero-allocation ASCII case-insensitive substring check (`query` is pre-lowercased).
 fn contains_casefold(value: &str, query: &str) -> bool {
+    if value.is_ascii() && query.is_ascii() {
+        if query.is_empty() {
+            return true;
+        }
+        return value
+            .as_bytes()
+            .windows(query.len())
+            .any(|window| window.eq_ignore_ascii_case(query.as_bytes()));
+    }
     value.to_lowercase().contains(query)
 }
 

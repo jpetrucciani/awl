@@ -1,20 +1,23 @@
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
-use aws_sdk_sqs::types::{MessageAttributeValue, QueueAttributeName};
+use aws_sdk_sqs::types::{
+    DeleteMessageBatchRequestEntry, MessageAttributeValue, QueueAttributeName,
+};
 use serde::Serialize;
 
 use crate::cli::{Globals, SqsCommand, SqsReceiveArgs, SqsSendArgs, SqsSubcommand};
 use crate::client::AwsContext;
 use crate::error::{AwlError, Result};
-use crate::output::{self, Output};
+use crate::output::{self, Output, StreamEmitter};
 use crate::services::common;
 
 /// Opt-in for the unsigned SQS Query protocol adapter used with goaws, which
 /// does not speak the JSON protocol current SDKs use.
 const QUERY_PROTOCOL_ENV: &str = "AWL_SQS_QUERY_PROTOCOL";
+const DELETE_BATCH_LIMIT: usize = 10;
 
 #[derive(Debug, Serialize)]
 struct QueueRow {
@@ -90,21 +93,24 @@ async fn send(globals: &Globals, sqs: &Sqs, args: &SqsSendArgs) -> Result<()> {
 }
 
 /// Print each batch as it arrives, and only then delete it, so an interrupted
-/// or failed write never drops messages.
+/// or failed write never drops messages when draining to a file.
 async fn receive(globals: &Globals, sqs: &Sqs, args: &SqsReceiveArgs) -> Result<()> {
     let queue_url = sqs.queue_url(&args.queue).await?;
+    let mut emitter = StreamEmitter::new(globals);
     loop {
         let messages = sqs.receive(&queue_url, args).await?;
         if !messages.is_empty() {
-            output::emit(globals, Output::many(messages.iter().collect())?)?;
+            emitter.push_many(messages.iter().collect())?;
             if args.delete {
-                for receipt_handle in messages.iter().filter_map(|m| m.receipt_handle.as_deref()) {
-                    sqs.delete(&queue_url, receipt_handle).await?;
-                }
+                let handles = messages
+                    .iter()
+                    .filter_map(|m| m.receipt_handle.as_deref())
+                    .collect::<Vec<_>>();
+                sqs.delete_batch(&queue_url, &handles).await?;
             }
         }
         if !args.follow {
-            return Ok(());
+            return emitter.finish();
         }
     }
 }
@@ -124,6 +130,7 @@ impl Sqs {
         let endpoint = globals
             .endpoint_url
             .clone()
+            .filter(|s| !s.is_empty())
             .or_else(|| std::env::var("AWS_ENDPOINT_URL_SQS").ok())
             .or_else(|| std::env::var("AWS_ENDPOINT_URL").ok())
             .ok_or_else(|| AwlError::Usage {
@@ -291,25 +298,54 @@ impl Sqs {
         }
     }
 
-    async fn delete(&self, queue_url: &str, receipt_handle: &str) -> Result<()> {
+    async fn delete_batch(&self, queue_url: &str, receipt_handles: &[&str]) -> Result<()> {
+        if receipt_handles.is_empty() {
+            return Ok(());
+        }
         match self {
             Sqs::Sdk(client) => {
-                client
-                    .delete_message()
-                    .queue_url(queue_url)
-                    .receipt_handle(receipt_handle)
-                    .send()
-                    .await
-                    .map_err(AwlError::sdk)?;
+                for chunk in receipt_handles.chunks(DELETE_BATCH_LIMIT) {
+                    let entries = chunk
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, handle)| {
+                            DeleteMessageBatchRequestEntry::builder()
+                                .id(format!("m{idx}"))
+                                .receipt_handle(*handle)
+                                .build()
+                                .map_err(AwlError::aws)
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    let response = client
+                        .delete_message_batch()
+                        .queue_url(queue_url)
+                        .set_entries(Some(entries))
+                        .send()
+                        .await
+                        .map_err(AwlError::sdk)?;
+                    if let Some(error) = response.failed().first() {
+                        return Err(AwlError::Aws {
+                            message: format!(
+                                "delete_message_batch failed: {}: {} ({} of {} failed)",
+                                error.code(),
+                                error.message().unwrap_or_default(),
+                                response.failed().len(),
+                                chunk.len(),
+                            ),
+                        });
+                    }
+                }
             }
             Sqs::Query(client) => {
-                client
-                    .request(&[
-                        ("Action", "DeleteMessage"),
-                        ("QueueUrl", queue_url),
-                        ("ReceiptHandle", receipt_handle),
-                    ])
-                    .await?;
+                for receipt_handle in receipt_handles {
+                    client
+                        .request(&[
+                            ("Action", "DeleteMessage"),
+                            ("QueueUrl", queue_url),
+                            ("ReceiptHandle", receipt_handle),
+                        ])
+                        .await?;
+                }
             }
         }
         Ok(())
@@ -364,6 +400,7 @@ impl Sqs {
     }
 }
 
+#[derive(Debug, Eq, PartialEq)]
 struct QueryClient {
     host: String,
     host_header: String,
@@ -382,15 +419,12 @@ impl QueryClient {
             .split_once('/')
             .map(|(host_port, path)| (host_port, format!("/{path}")))
             .unwrap_or((rest, "/".to_owned()));
-        let (host, port) = match host_port.rsplit_once(':') {
-            Some((host, port)) => (
-                host.to_owned(),
-                port.parse::<u16>().map_err(|error| AwlError::Endpoint {
-                    message: format!("invalid SQS endpoint port in {endpoint:?}: {error}"),
-                })?,
-            ),
-            None => (host_port.to_owned(), 80),
-        };
+        let (host, port) = parse_host_port(host_port, endpoint)?;
+        if host.is_empty() {
+            return Err(AwlError::Endpoint {
+                message: format!("invalid SQS endpoint host in {endpoint:?}"),
+            });
+        }
         Ok(Self {
             host,
             host_header: host_port.to_owned(),
@@ -400,20 +434,22 @@ impl QueryClient {
     }
 
     async fn request(&self, params: &[(&str, &str)]) -> Result<String> {
-        let mut query = vec!["Version=2012-11-05".to_owned()];
-        query.extend(params.iter().map(|(key, value)| {
+        let mut form = vec!["Version=2012-11-05".to_owned()];
+        form.extend(params.iter().map(|(key, value)| {
             format!(
                 "{}={}",
                 urlencoding::encode(key),
                 urlencoding::encode(value)
             )
         }));
-        // HTTP/1.0 keeps the response un-chunked and closes the connection.
+        let body = form.join("&");
+        // HTTP/1.0 keeps the response un-chunked and closes the connection; POST avoids URL limits on large bodies.
         let request = format!(
-            "GET {}?{} HTTP/1.0\r\nHost: {}\r\n\r\n",
+            "POST {} HTTP/1.0\r\nHost: {}\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{}",
             self.path,
-            query.join("&"),
-            self.host_header
+            self.host_header,
+            body.len(),
+            body
         );
         let address = (self.host.clone(), self.port);
         tokio::task::spawn_blocking(move || exchange(address, &request))
@@ -424,12 +460,57 @@ impl QueryClient {
     }
 }
 
+fn parse_host_port(host_port: &str, endpoint: &str) -> Result<(String, u16)> {
+    if let Some(bracketed) = host_port.strip_prefix('[') {
+        let Some((host, tail)) = bracketed.split_once(']') else {
+            return Err(AwlError::Endpoint {
+                message: format!("invalid IPv6 SQS endpoint in {endpoint:?}"),
+            });
+        };
+        let port = match tail {
+            "" => 80,
+            _ => tail
+                .strip_prefix(':')
+                .ok_or_else(|| AwlError::Endpoint {
+                    message: format!("invalid IPv6 SQS endpoint port in {endpoint:?}"),
+                })?
+                .parse::<u16>()
+                .map_err(|error| AwlError::Endpoint {
+                    message: format!("invalid SQS endpoint port in {endpoint:?}: {error}"),
+                })?,
+        };
+        return Ok((host.to_owned(), port));
+    }
+    match host_port.rsplit_once(':') {
+        Some((host, port)) => Ok((
+            host.to_owned(),
+            port.parse::<u16>().map_err(|error| AwlError::Endpoint {
+                message: format!("invalid SQS endpoint port in {endpoint:?}: {error}"),
+            })?,
+        )),
+        None => Ok((host_port.to_owned(), 80)),
+    }
+}
+
 fn exchange(address: (String, u16), request: &str) -> Result<String> {
-    let mut stream = TcpStream::connect(address).map_err(|error| AwlError::Endpoint {
-        message: error.to_string(),
-    })?;
+    let addr = (address.0.as_str(), address.1)
+        .to_socket_addrs()
+        .map_err(|error| AwlError::Endpoint {
+            message: error.to_string(),
+        })?
+        .next()
+        .ok_or_else(|| AwlError::Endpoint {
+            message: format!("could not resolve SQS endpoint {}:{}", address.0, address.1),
+        })?;
+    let mut stream =
+        TcpStream::connect_timeout(&addr, Duration::from_secs(10)).map_err(|error| {
+            AwlError::Endpoint {
+                message: error.to_string(),
+            }
+        })?;
     // Long polls wait up to 20s; anything much longer is a hung endpoint.
     stream.set_read_timeout(Some(Duration::from_secs(60)))?;
+    stream.set_write_timeout(Some(Duration::from_secs(30)))?;
     stream.write_all(request.as_bytes())?;
     let mut response = Vec::new();
     stream.read_to_end(&mut response)?;
@@ -456,12 +537,16 @@ fn exchange(address: (String, u16), request: &str) -> Result<String> {
     })
 }
 
-fn first_tag_value(xml: &str, tag: &str) -> Option<String> {
+fn first_tag_raw(xml: &str, tag: &str) -> Option<String> {
     let open = format!("<{tag}>");
     let close = format!("</{tag}>");
     let start = xml.find(&open)? + open.len();
     let end = xml[start..].find(&close)? + start;
-    Some(unescape_xml(xml[start..end].trim()))
+    Some(unescape_xml(&xml[start..end]))
+}
+
+fn first_tag_value(xml: &str, tag: &str) -> Option<String> {
+    first_tag_raw(xml, tag).map(|value| value.trim().to_owned())
 }
 
 fn sections<'a>(xml: &'a str, tag: &str) -> Vec<&'a str> {
@@ -494,7 +579,7 @@ fn message_rows(queue_url: &str, xml: &str) -> Vec<MessageRow> {
             queue_url: queue_url.to_owned(),
             message_id: first_tag_value(message, "MessageId"),
             receipt_handle: first_tag_value(message, "ReceiptHandle"),
-            body: first_tag_value(message, "Body"),
+            body: first_tag_raw(message, "Body"),
         })
         .collect()
 }
@@ -554,11 +639,41 @@ fn unescape_xml(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::{QueryClient, message_rows, unescape_xml};
+
     #[test]
     fn unescape_xml_decodes_named_and_numeric_entities() {
         assert_eq!(
-            crate::services::sqs::unescape_xml("{&#34;id&#34;: 1}&#xA;a &amp;&lt;b&gt; & c"),
+            unescape_xml("{&#34;id&#34;: 1}&#xA;a &amp;&lt;b&gt; & c"),
             "{\"id\": 1}\na &<b> & c"
         );
+    }
+
+    #[test]
+    fn message_rows_preserve_body_whitespace() {
+        let xml = "<ReceiveMessageResponse><Message><MessageId> 1 </MessageId><ReceiptHandle> rh </ReceiptHandle><Body>  padded\n</Body></Message></ReceiveMessageResponse>";
+        let rows = message_rows("http://127.0.0.1:4100/q", xml);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].message_id.as_deref(), Some("1"));
+        assert_eq!(rows[0].receipt_handle.as_deref(), Some("rh"));
+        assert_eq!(rows[0].body.as_deref(), Some("  padded\n"));
+    }
+
+    #[test]
+    fn query_client_parses_ipv4_and_ipv6_endpoints() {
+        let v4 = QueryClient::new("http://127.0.0.1:4100/queue").expect("ipv4");
+        assert_eq!(v4.host, "127.0.0.1");
+        assert_eq!(v4.port, 4100);
+        assert_eq!(v4.path, "/queue");
+
+        let v6 = QueryClient::new("http://[::1]:4100").expect("ipv6");
+        assert_eq!(v6.host, "::1");
+        assert_eq!(v6.port, 4100);
+        assert_eq!(v6.host_header, "[::1]:4100");
+        assert_eq!(v6.path, "/");
+
+        let v6_default = QueryClient::new("http://[::1]/q").expect("ipv6 default port");
+        assert_eq!(v6_default.host, "::1");
+        assert_eq!(v6_default.port, 80);
     }
 }

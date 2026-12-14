@@ -151,23 +151,89 @@ async fn local_s3_and_sqs_round_trip() -> Result<(), Box<dyn std::error::Error>>
         .success()
         .stdout(predicate::str::is_empty());
 
-    create_queue(&sqs_endpoint, "awl-test").await?;
+    // Streaming s3 ls --output json emits a valid JSON array.
+    let ls_json = awl()
+        .envs(local_env(&s3_endpoint, &sqs_endpoint))
+        .args([
+            "--output",
+            "json",
+            "s3",
+            "ls",
+            "s3://awl-test/",
+            "--recursive",
+        ])
+        .output()?;
+    assert!(ls_json.status.success());
+    let ls_rows: Vec<serde_json::Value> = serde_json::from_slice(&ls_json.stdout)?;
+    assert!(ls_rows.len() >= 3);
 
+    // Streaming s3 du aggregates counts and bytes accurately.
+    let du_json = awl()
+        .envs(local_env(&s3_endpoint, &sqs_endpoint))
+        .args(["--output", "json", "s3", "du", "s3://awl-test/logs"])
+        .output()?;
+    assert!(du_json.status.success());
+    let du_row: serde_json::Value = serde_json::from_slice(&du_json.stdout)?;
+    assert_eq!(du_row["objects"], 1);
+    assert_eq!(du_row["bytes"], 4);
+
+    // Self-move is rejected without deleting the object.
     awl()
         .envs(local_env(&s3_endpoint, &sqs_endpoint))
-        .args(["--output", "json", "sqs", "send", "awl-test", "hello sqs"])
+        .args([
+            "s3",
+            "mv",
+            "s3://awl-test/hello.txt",
+            "s3://awl-test/hello.txt",
+        ])
+        .assert()
+        .code(2);
+    awl()
+        .envs(local_env(&s3_endpoint, &sqs_endpoint))
+        .args(["s3", "head", "s3://awl-test/hello.txt"])
+        .assert()
+        .success();
+
+    // Streaming s3 rm -r deletes only under the directory prefix.
+    awl()
+        .envs(local_env(&s3_endpoint, &sqs_endpoint))
+        .args(["--output", "json", "s3", "rm", "-r", "s3://awl-test/logs"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("logs/new.txt"));
+    awl()
+        .envs(local_env(&s3_endpoint, &sqs_endpoint))
+        .args(["s3", "head", "s3://awl-test/logs-archive/keep.txt"])
+        .assert()
+        .success();
+
+    create_queue(&sqs_endpoint, "awl-test").await?;
+
+    let body_with_whitespace = "  hello sqs\nline 2  ";
+    awl()
+        .envs(local_env(&s3_endpoint, &sqs_endpoint))
+        .args([
+            "--output",
+            "json",
+            "sqs",
+            "send",
+            "awl-test",
+            body_with_whitespace,
+        ])
         .assert()
         .success()
         .stdout(predicate::str::contains("message_id"));
 
-    awl()
+    let recv = awl()
         .envs(local_env(&s3_endpoint, &sqs_endpoint))
         .args([
             "--output", "json", "sqs", "receive", "awl-test", "--wait", "0", "--delete",
         ])
-        .assert()
-        .success()
-        .stdout(predicate::str::contains("hello sqs"));
+        .output()?;
+    assert!(recv.status.success());
+    let recv_rows: Vec<serde_json::Value> = serde_json::from_slice(&recv.stdout)?;
+    assert_eq!(recv_rows.len(), 1);
+    assert_eq!(recv_rows[0]["body"], body_with_whitespace);
 
     Ok(())
 }

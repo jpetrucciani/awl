@@ -98,3 +98,96 @@ fn sts_without_region_does_not_probe_imds_for_region() {
         "{stderr}"
     );
 }
+
+#[test]
+fn s3_mv_and_cp_reject_identical_source_and_destination() {
+    for sub in ["mv", "cp"] {
+        Command::cargo_bin("awl")
+            .expect("test binary exists")
+            .args(["s3", sub, "s3://bucket/key.txt", "s3://bucket/key.txt"])
+            .assert()
+            .code(2)
+            .stderr(predicate::str::contains(
+                "source and destination are the same",
+            ));
+    }
+}
+
+#[test]
+fn s3_object_commands_reject_empty_key() {
+    for args in [
+        vec!["s3", "get", "s3://bucket"],
+        vec!["s3", "head", "s3://bucket/"],
+        vec!["s3", "presign", "s3://bucket"],
+    ] {
+        Command::cargo_bin("awl")
+            .expect("test binary exists")
+            .args(&args)
+            .assert()
+            .code(2)
+            .stderr(predicate::str::contains("missing an object key"));
+    }
+}
+
+#[test]
+fn sts_assume_requires_mfa_serial_and_token_together() {
+    Command::cargo_bin("awl")
+        .expect("test binary exists")
+        .env("AWS_ACCESS_KEY_ID", "local")
+        .env("AWS_SECRET_ACCESS_KEY", "local")
+        .env("AWS_REGION", "us-east-1")
+        .env_remove("AWL_ROLE_ARN")
+        .env_remove("AWL_MFA_SERIAL")
+        .args([
+            "--mfa-token",
+            "123456",
+            "sts",
+            "assume",
+            "arn:aws:iam::123456789012:role/test",
+        ])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains(
+            "--mfa-token and --mfa-serial must be provided together",
+        ));
+}
+
+#[test]
+fn cli_rejects_invalid_numeric_bounds() {
+    for args in [
+        vec!["--max-attempts", "0", "sts", "whoami"],
+        vec!["ec2", "types", "--min-memory", "NaN"],
+        vec!["sqs", "send", "q", "hi", "--delay", "901"],
+        vec![
+            "route53",
+            "set",
+            "Z123",
+            "a.example.com",
+            "A",
+            "1.2.3.4",
+            "--ttl",
+            "-1",
+        ],
+    ] {
+        Command::cargo_bin("awl")
+            .expect("test binary exists")
+            .args(&args)
+            .assert()
+            .code(2);
+    }
+}
+
+#[test]
+fn ec2_ssh_checks_plugin_before_calling_aws() {
+    Command::cargo_bin("awl")
+        .expect("test binary exists")
+        .env("PATH", "")
+        .env("AWS_ACCESS_KEY_ID", "local")
+        .env("AWS_SECRET_ACCESS_KEY", "local")
+        .env("AWS_REGION", "us-east-1")
+        .env("AWS_ENDPOINT_URL_SSM", "http://127.0.0.1:1")
+        .args(["ec2", "ssh", "i-1234567890abcdef0"])
+        .assert()
+        .code(9)
+        .stderr(predicate::str::contains("session-manager-plugin"));
+}

@@ -2,34 +2,100 @@ name: release
 
 on:
   push:
-    tags:
-      - 'v*'
-  release:
-    types:
-      - published
-  workflow_call:
-    inputs:
-      tag:
-        description: Release tag to build and publish, for example v0.1.0
-        required: true
-        type: string
+    branches:
+      - main
   workflow_dispatch:
     inputs:
-      tag:
-        description: Release tag to build and publish, for example v0.1.0
-        required: true
-        type: string
+      force:
+        description: Rebuild and update release even if tag already exists
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
 
 concurrency:
-  group: release-${{ inputs.tag || github.event.release.tag_name || github.ref_name }}
+  group: release-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
+  check:
+    name: Check Cargo.toml version & CHANGELOG.md
+    runs-on: ubuntu-latest
+    outputs:
+      should_release: ${{ steps.meta.outputs.should_release }}
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: meta
+        name: Resolve version, tag existence, Cargo.lock, and changelog entry
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="$(python3 -c '
+          import tomllib, pathlib
+          data = tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))
+          ver = data.get("workspace", {}).get("package", {}).get("version") or data.get("package", {}).get("version")
+          if not ver:
+              raise SystemExit("error: could not find version in Cargo.toml")
+          print(ver)
+          ')"
+
+          if [[ ! "${VERSION}" =~ ^[0-9]+[.][0-9]+[.][0-9]+(-[0-9A-Za-z.-]+)?([+][0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Cargo.toml package.version is not valid SemVer: ${VERSION}"
+            exit 1
+          fi
+
+          TAG="v${VERSION}"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+          TAG_EXISTS=false
+          if git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null 2>&1; then
+            TAG_EXISTS=true
+          fi
+
+          if [[ "${TAG_EXISTS}" == "true" && "${{ inputs.force }}" != "true" ]]; then
+            echo "Tag ${TAG} already exists on origin; skipping release."
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          python3 - "${VERSION}" <<'PY'
+          import pathlib, re, sys, tomllib
+
+          version = sys.argv[1]
+
+          lock = tomllib.loads(pathlib.Path("Cargo.lock").read_text(encoding="utf-8"))
+          pkgs = [p for p in lock.get("package", []) if p.get("name") == "awl-cli"]
+          if not pkgs or pkgs[0].get("version") != version:
+              found = pkgs[0].get("version") if pkgs else "<missing>"
+              sys.exit(
+                  f"error: Cargo.lock awl-cli version ({found}) does not match Cargo.toml ({version}); run `update_lock`"
+              )
+
+          changelog = pathlib.Path("CHANGELOG.md")
+          if not changelog.is_file():
+              sys.exit("error: CHANGELOG.md not found")
+          text = changelog.read_text(encoding="utf-8")
+          m = re.search(rf"^## \[{re.escape(version)}\][^\n]*\n(.*?)(?=^## \[|\Z)", text, re.M | re.S)
+          if not m or not m.group(1).strip():
+              sys.exit(
+                  f"error: CHANGELOG.md is missing a non-empty '## [{version}]' section for release {version}"
+              )
+          print(f"Verified Cargo.lock and CHANGELOG.md section for {version}.")
+          PY
+
+          echo "should_release=true" >> "$GITHUB_OUTPUT"
+          echo "Ready to build and release ${TAG}."
+
   build:
-    name: build ${{ matrix.asset }}
+    name: Build (${{ matrix.asset }})
+    needs: check
+    if: needs.check.outputs.should_release == 'true'
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -39,45 +105,57 @@ jobs:
             target: x86_64-unknown-linux-musl
             asset: awl-linux-amd64
             verify_static: true
+            verify_version: true
           - runner: ubuntu-latest
             target: aarch64-unknown-linux-musl
             asset: awl-linux-aarch64
             verify_static: true
+            verify_version: false
           - runner: ubuntu-latest
             target: x86_64-pc-windows-gnu
             asset: awl-windows-amd64.exe
             verify_static: false
+            verify_version: false
           - runner: macos-15
             target: aarch64-apple-darwin
             asset: awl-macos-aarch64
             verify_static: false
+            verify_version: true
     env:
-      TAG_NAME: ${{ inputs.tag || github.event.release.tag_name || github.ref_name }}
+      VERSION: ${{ needs.check.outputs.version }}
     steps:
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ inputs.tag || github.event.release.tag_name || github.ref_name }}
+
       - uses: cachix/install-nix-action@v31
         with:
           extra_nix_config: |
             extra-substituters = https://cache.g7c.us
             extra-trusted-public-keys = cache.g7c.us:dSWpE2B5zK/Fahd7npIQWM4izRnVL+a4LiCAnrjdoFY=
+
       - name: Build binary
         run: |
           set -euo pipefail
-          version="${TAG_NAME#v}"
           if [ "$RUNNER_OS" = "macOS" ]; then
             export NIX_BUILD_SHELL="$(nix-build --no-out-link default.nix -A bashInteractive)/bin/bash"
           fi
-          nix-shell --fallback --run "release_artifacts $version ${{ matrix.target }}"
+          nix-shell --fallback --run "release_artifacts $VERSION ${{ matrix.target }}"
           mkdir -p release-out
-          cp "dist/v$version/${{ matrix.asset }}" release-out/
+          cp "dist/v$VERSION/${{ matrix.asset }}" release-out/
+
       - name: Verify Linux static binary
         if: matrix.verify_static
         run: |
+          set -euo pipefail
           asset="release-out/${{ matrix.asset }}"
           file "$asset"
           file "$asset" | grep -q 'statically linked'
+
+      - name: Smoke-test --version
+        if: matrix.verify_version
+        run: |
+          set -euo pipefail
+          "release-out/${{ matrix.asset }}" --version | grep -q "${VERSION}"
+
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
@@ -85,26 +163,53 @@ jobs:
           path: release-out/${{ matrix.asset }}
           if-no-files-found: error
 
-  publish:
-    name: publish release
-    needs: build
+  release:
+    name: Create Tag & GitHub Release
+    needs: [check, build]
+    if: needs.check.outputs.should_release == 'true'
     runs-on: ubuntu-latest
-    env:
-      TAG_NAME: ${{ inputs.tag || github.event.release.tag_name || github.ref_name }}
     steps:
+      - uses: actions/checkout@v4
+
       - name: Download binaries
         uses: actions/download-artifact@v4
         with:
           path: release-files
           merge-multiple: true
+
       - name: Write checksums
         working-directory: release-files
-        run: sha256sum awl-* > SHA256SUMS
-      - name: Upload release assets
+        run: |
+          set -euo pipefail
+          sha256sum awl-* | LC_ALL=C sort -k2 > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Extract release notes from CHANGELOG.md
+        shell: bash
+        env:
+          VERSION: ${{ needs.check.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, pathlib, re
+
+          version = os.environ["VERSION"]
+          text = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+          m = re.search(rf"^## \[{re.escape(version)}\][^\n]*\n(.*?)(?=^## \[|\Z)", text, re.M | re.S)
+          if not m or not m.group(1).strip():
+              raise SystemExit(f"error: missing CHANGELOG.md section for {version}")
+          pathlib.Path("release-notes.md").write_text(m.group(1).strip() + "\n", encoding="utf-8")
+          PY
+          cat release-notes.md
+
+      - name: Create Tag & Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ needs.check.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: awl ${{ needs.check.outputs.tag }}
+          body_path: release-notes.md
+          generate_release_notes: false
           files: release-files/*
-          tag_name: ${{ env.TAG_NAME }}
           make_latest: true
-          generate_release_notes: true
           overwrite_files: true

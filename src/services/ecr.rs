@@ -229,19 +229,27 @@ struct ImageRef {
     id: ImageId,
 }
 
+const ACCEPTED_MANIFEST_MEDIA_TYPES: [&str; 4] = [
+    "application/vnd.docker.distribution.manifest.v2+json",
+    "application/vnd.docker.distribution.manifest.list.v2+json",
+    "application/vnd.oci.image.manifest.v1+json",
+    "application/vnd.oci.image.index.v1+json",
+];
+
 async fn copy_manifest(
     client: &aws_sdk_ecr::Client,
     src: &ImageRef,
     dst_repo: &str,
     dst_tag: &str,
 ) -> Result<()> {
-    let source = client
+    let mut request = client
         .batch_get_image()
         .repository_name(&src.repo)
-        .image_ids(src.id.identifier())
-        .send()
-        .await
-        .map_err(AwlError::sdk)?;
+        .image_ids(src.id.identifier());
+    for media_type in ACCEPTED_MANIFEST_MEDIA_TYPES {
+        request = request.accepted_media_types(media_type);
+    }
+    let source = request.send().await.map_err(AwlError::sdk)?;
     let Some(image) = source.images().first() else {
         return Err(AwlError::NotFound {
             message: format!("image {}{} not found", src.repo, src.id),
@@ -278,9 +286,18 @@ async fn copy_manifest(
     }
 }
 
-/// Parse `repo:tag` or `repo@sha256:digest`.
+/// Parse `repo:tag`, `repo@sha256:digest`, or `repo:tag@sha256:digest`.
 fn parse_image_ref(value: &str) -> Result<ImageRef> {
-    if let Some((repo, digest)) = value.split_once('@') {
+    if let Some((repo_part, digest)) = value.split_once('@') {
+        let repo = repo_part
+            .rsplit_once(':')
+            .map(|(repo, _)| repo)
+            .unwrap_or(repo_part);
+        if repo.is_empty() || digest.is_empty() {
+            return Err(AwlError::Usage {
+                message: format!("expected repo:tag or repo@sha256:digest, got {value:?}"),
+            });
+        }
         return Ok(ImageRef {
             repo: repo.to_owned(),
             id: ImageId::Digest(digest.to_owned()),
@@ -294,5 +311,40 @@ fn parse_image_ref(value: &str) -> Result<ImageRef> {
         _ => Err(AwlError::Usage {
             message: format!("expected repo:tag or repo@sha256:digest, got {value:?}"),
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ImageId, parse_image_ref};
+
+    #[test]
+    fn parse_image_ref_validates_tags_and_digests() {
+        let tagged = parse_image_ref("app/api:v1").expect("tagged");
+        assert_eq!(tagged.repo, "app/api");
+        assert!(matches!(tagged.id, ImageId::Tag(ref t) if t == "v1"));
+
+        let digested = parse_image_ref("app/api@sha256:abc").expect("digested");
+        assert_eq!(digested.repo, "app/api");
+        assert!(matches!(digested.id, ImageId::Digest(ref d) if d == "sha256:abc"));
+
+        let pinned = parse_image_ref("app/api:v1@sha256:abc").expect("pinned");
+        assert_eq!(pinned.repo, "app/api");
+        assert!(matches!(pinned.id, ImageId::Digest(ref d) if d == "sha256:abc"));
+
+        for invalid in [
+            "",
+            "app",
+            "app:",
+            ":v1",
+            "@sha256:abc",
+            "app@",
+            ":v1@sha256:abc",
+        ] {
+            assert!(
+                parse_image_ref(invalid).is_err(),
+                "{invalid:?} should be rejected"
+            );
+        }
     }
 }

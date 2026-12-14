@@ -93,7 +93,7 @@ awl s3 head s3://bucket/markers/ready >/dev/null 2>&1
 case $? in 0) echo ready ;; 5) echo "not yet" ;; *) exit 1 ;; esac
 ```
 
-**Queues**: received batches are printed before they are deleted, so draining a dead-letter queue to a file is safe to interrupt.
+**Queues**: received batches are printed before they are deleted, so draining a dead-letter queue to a file is safe to interrupt (when piping to a command that exits early such as `head`, pass `--max 1` so unread messages in a buffered batch are not deleted).
 
 ```sh
 awl sqs receive orders-dlq --follow --delete >> orders-dlq.jsonl
@@ -210,7 +210,7 @@ The shell wraps `gofakes3` and `goaws` for local testing:
 local_aws start
 eval "$(local_aws env)"
 local_aws stop
-local_aws run -- cargo test --test local_s3_sqs -- --test-threads=1
+cargo test --test local_s3_sqs -- --test-threads=1
 ```
 
 `goaws` only speaks the SQS Query protocol, which current SDKs no longer use, so `local_aws env` sets `AWL_SQS_QUERY_PROTOCOL=true` to switch `awl sqs` to a small unsigned Query client. Leave it unset for real SQS.

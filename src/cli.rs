@@ -63,6 +63,10 @@ pub struct Globals {
     #[arg(long, global = true, env = "AWL_ROLE_SESSION_NAME")]
     pub role_session_name: Option<String>,
 
+    /// MFA device ARN or serial number for `awl sts assume`
+    #[arg(long, global = true, env = "AWL_MFA_SERIAL")]
+    pub mfa_serial: Option<String>,
+
     /// MFA token code for `awl sts assume`
     #[arg(long, global = true)]
     pub mfa_token: Option<String>,
@@ -72,7 +76,7 @@ pub struct Globals {
     pub retry_mode: Option<RetryMode>,
 
     /// Maximum total AWS attempts including the first request
-    #[arg(long, global = true, env = "AWS_MAX_ATTEMPTS")]
+    #[arg(long, global = true, env = "AWS_MAX_ATTEMPTS", value_parser = clap::value_parser!(u32).range(1..))]
     pub max_attempts: Option<u32>,
 }
 
@@ -385,8 +389,8 @@ pub struct SqsSendArgs {
     pub queue: String,
     /// Message body, or `-` to read stdin
     pub body: String,
-    /// Delay delivery by this many seconds
-    #[arg(long)]
+    /// Delay delivery by this many seconds (0-900)
+    #[arg(long, value_parser = clap::value_parser!(i32).range(0..=900))]
     pub delay: Option<i32>,
     /// String message attribute (repeatable)
     #[arg(long = "attribute", value_name = "KEY=VALUE", value_parser = parse_key_value)]
@@ -409,10 +413,10 @@ pub struct SqsReceiveArgs {
     /// Long-poll wait in seconds (0-20)
     #[arg(long, env = "AWL_SQS_WAIT_SECONDS", default_value_t = 20, value_parser = clap::value_parser!(i32).range(0..=20))]
     pub wait: i32,
-    /// Visibility timeout in seconds for received messages
-    #[arg(long)]
+    /// Visibility timeout in seconds for received messages (0-43200)
+    #[arg(long, value_parser = clap::value_parser!(i32).range(0..=43200))]
     pub visibility: Option<i32>,
-    /// Delete each batch after it has been printed
+    /// Delete each batch after it has been printed (safe for files; use --max 1 if piping to early-exiting readers)
     #[arg(long)]
     pub delete: bool,
     /// Keep polling and print messages as they arrive
@@ -856,11 +860,11 @@ pub struct Ec2TypesArgs {
     pub max_vcpu: Option<u32>,
 
     /// Minimum memory in GiB
-    #[arg(long)]
+    #[arg(long, value_parser = parse_finite_f64)]
     pub min_memory: Option<f64>,
 
     /// Maximum memory in GiB
-    #[arg(long)]
+    #[arg(long, value_parser = parse_finite_f64)]
     pub max_memory: Option<f64>,
 
     /// Sort output
@@ -1098,7 +1102,7 @@ pub struct Route53SetArgs {
     /// Record values (TXT values need their own quotes)
     #[arg(required = true)]
     pub values: Vec<String>,
-    #[arg(long, default_value_t = 300)]
+    #[arg(long, default_value_t = 300, value_parser = clap::value_parser!(i64).range(0..))]
     pub ttl: i64,
     #[arg(long, value_enum, default_value_t = Route53Action::Upsert)]
     pub action: Route53Action,
@@ -1202,22 +1206,56 @@ fn parse_key_value(value: &str) -> std::result::Result<(String, String), String>
 
 pub fn parse_duration(value: &str) -> std::result::Result<Duration, String> {
     let (number, multiplier) = if let Some(number) = value.strip_suffix('s') {
-        (number, 1)
+        (number, 1u64)
     } else if let Some(number) = value.strip_suffix('m') {
-        (number, 60)
+        (number, 60u64)
     } else if let Some(number) = value.strip_suffix('h') {
         (number, 60 * 60)
     } else if let Some(number) = value.strip_suffix('d') {
         (number, 60 * 60 * 24)
     } else {
-        (value, 1)
+        (value, 1u64)
     };
-    let seconds = number
+    let count = number
         .parse::<u64>()
         .map_err(|error| format!("invalid duration {value:?}: {error}"))?;
-    Ok(Duration::from_secs(seconds.saturating_mul(multiplier)))
+    let seconds = count
+        .checked_mul(multiplier)
+        .ok_or_else(|| format!("duration {value:?} overflows"))?;
+    Ok(Duration::from_secs(seconds))
+}
+
+fn parse_finite_f64(value: &str) -> std::result::Result<f64, String> {
+    let parsed = value
+        .parse::<f64>()
+        .map_err(|error| format!("invalid number {value:?}: {error}"))?;
+    if !parsed.is_finite() {
+        return Err(format!("expected a finite number, got {value:?}"));
+    }
+    Ok(parsed)
 }
 
 pub fn filename(path: &std::path::Path) -> Option<&OsStr> {
     path.file_name().filter(|name| !name.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    #[test]
+    fn parse_duration_rejects_overflow() {
+        assert_eq!(
+            super::parse_duration("2h").expect("valid"),
+            Duration::from_secs(7200)
+        );
+        assert!(super::parse_duration("999999999999999999d").is_err());
+    }
+
+    #[test]
+    fn parse_finite_f64_rejects_nan_and_inf() {
+        assert_eq!(super::parse_finite_f64("16.5").expect("finite"), 16.5);
+        assert!(super::parse_finite_f64("NaN").is_err());
+        assert!(super::parse_finite_f64("inf").is_err());
+    }
 }

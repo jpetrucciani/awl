@@ -6,8 +6,12 @@ on:
     branches:
       - '**'
 
+permissions:
+  contents: read
+
 jobs:
   test:
+    name: Checks (fmt, clippy, unit + integration tests)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -18,3 +22,61 @@ jobs:
             extra-trusted-public-keys = cache.g7c.us:dSWpE2B5zK/Fahd7npIQWM4izRnVL+a4LiCAnrjdoFY=
       - name: checks (fmt, clippy, unit + integration tests)
         run: nix-build --no-out-link -A checks
+
+  tla:
+    name: TLA+ Formal Verification (everystate)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Run TLA+ specs & broken-mutation checks
+        run: ./scripts/verify-tla.sh
+
+  release-readiness:
+    name: Check Cargo.toml / Cargo.lock / CHANGELOG.md sync
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Validate CHANGELOG.md & Cargo.lock if Cargo.toml version is untagged
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="$(python3 -c '
+          import tomllib, pathlib
+          data = tomllib.loads(pathlib.Path("Cargo.toml").read_text(encoding="utf-8"))
+          print(data.get("workspace", {}).get("package", {}).get("version") or data["package"]["version"])
+          ')"
+
+          if git rev-parse -q --verify "refs/tags/v${VERSION}" >/dev/null; then
+            echo "Version ${VERSION} is already tagged; no release bump in this PR."
+            exit 0
+          fi
+
+          echo "Detected untagged Cargo.toml version ${VERSION}; verifying Cargo.lock and CHANGELOG.md..."
+          python3 - "${VERSION}" <<'PY'
+          import pathlib, re, sys, tomllib
+
+          version = sys.argv[1]
+
+          lock = tomllib.loads(pathlib.Path("Cargo.lock").read_text(encoding="utf-8"))
+          pkgs = [p for p in lock.get("package", []) if p.get("name") == "awl-cli"]
+          if not pkgs or pkgs[0].get("version") != version:
+              found = pkgs[0].get("version") if pkgs else "<missing>"
+              sys.exit(
+                  f"error: Cargo.lock awl-cli version ({found}) does not match Cargo.toml ({version}); run `update_lock`."
+              )
+
+          text = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+          m = re.search(rf"^## \[{re.escape(version)}\][^\n]*\n(.*?)(?=^## \[|\Z)", text, re.M | re.S)
+          if not m or not m.group(1).strip():
+              sys.exit(
+                  f"error: Cargo.toml bumped to {version}, but CHANGELOG.md lacks a non-empty '## [{version}]' section."
+              )
+          print(f"Found valid Cargo.lock and CHANGELOG.md entry for {version}.")
+          PY

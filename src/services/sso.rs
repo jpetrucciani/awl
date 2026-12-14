@@ -37,9 +37,10 @@ pub async fn run(globals: &Globals, command: &SsoCommand) -> Result<()> {
 }
 
 fn run_aws(mut command: Command, action: &str) -> Result<()> {
+    // Keep stdout clean for awl's own structured acknowledgement output.
     let status = command
         .stdin(Stdio::inherit())
-        .stdout(Stdio::inherit())
+        .stdout(std::io::stderr())
         .stderr(Stdio::inherit())
         .status()
         .map_err(|error| match error.kind() {
@@ -62,8 +63,9 @@ fn ls(globals: &Globals) -> Result<()> {
     if !cache.exists() {
         return output::emit(globals, Output::Many(rows));
     }
-    for entry in std::fs::read_dir(cache)? {
-        let entry = entry?;
+    let mut entries = std::fs::read_dir(cache)?.collect::<std::io::Result<Vec<_>>>()?;
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
         if entry.path().extension().and_then(|value| value.to_str()) != Some("json") {
             continue;
         }

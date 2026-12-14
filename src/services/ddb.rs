@@ -172,8 +172,13 @@ pub async fn run(globals: &Globals, command: &DdbCommand) -> Result<()> {
     }
 }
 
-/// Use `--limit` as the page size too, so small limits do not over-read.
+/// Use `--limit` as the page size only when no `--filter` is present.
+/// DynamoDB applies `Limit` before `FilterExpression`, so capping page size
+/// with a filter turns `--limit 1 --filter ...` into one HTTP call per item.
 fn page_limit(expression: &DdbExpressionArgs) -> Option<i32> {
+    if expression.filter.is_some() {
+        return None;
+    }
     expression
         .limit
         .map(|limit| i32::try_from(limit).unwrap_or(i32::MAX))
@@ -260,11 +265,12 @@ fn typed_attr(value: serde_json::Value) -> Result<AttributeValue> {
                 .to_owned(),
         });
     };
-    let Some((tag, value)) = map.into_iter().next() else {
+    if map.len() != 1 {
         return Err(AwlError::Usage {
-            message: "empty DynamoDB JSON type descriptor".to_owned(),
+            message: "DynamoDB JSON type descriptor must have exactly one type key".to_owned(),
         });
-    };
+    }
+    let (tag, value) = map.into_iter().next().expect("checked len == 1");
     Ok(match tag.as_str() {
         "S" => AttributeValue::S(require_string(value, "S")?),
         "N" => AttributeValue::N(require_number(value)?),
@@ -364,9 +370,11 @@ fn attr_to_json(value: &AttributeValue) -> serde_json::Value {
 }
 
 fn item_to_json(item: &HashMap<String, AttributeValue>) -> serde_json::Value {
+    let mut keys = item.keys().collect::<Vec<_>>();
+    keys.sort_unstable();
     serde_json::Value::Object(
-        item.iter()
-            .map(|(key, value)| (key.clone(), attr_to_json(value)))
+        keys.into_iter()
+            .map(|key| (key.clone(), attr_to_json(&item[key])))
             .collect(),
     )
 }
@@ -386,12 +394,54 @@ fn require_number(value: serde_json::Value) -> Result<String> {
         serde_json::Value::String(text) => text,
         _ => String::new(),
     };
-    if text.parse::<f64>().is_err() {
+    if !is_valid_ddb_number(&text) {
         return Err(AwlError::Usage {
-            message: format!("DynamoDB N value must be numeric, got {text:?}"),
+            message: format!("DynamoDB N value must be a finite decimal number, got {text:?}"),
         });
     }
     Ok(text)
+}
+
+/// Validate decimal/scientific syntax accepted by DynamoDB N attributes
+/// (rejecting NaN, inf, whitespace, and non-numeric strings while allowing
+/// arbitrary-precision decimals beyond f64 range).
+fn is_valid_ddb_number(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    if bytes.get(i).is_some_and(|&b| b == b'+' || b == b'-') {
+        i += 1;
+    }
+    let int_start = i;
+    while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+        i += 1;
+    }
+    let has_int = i > int_start;
+    let mut has_frac = false;
+    if bytes.get(i) == Some(&b'.') {
+        i += 1;
+        let frac_start = i;
+        while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+        has_frac = i > frac_start;
+    }
+    if !has_int && !has_frac {
+        return false;
+    }
+    if bytes.get(i).is_some_and(|&b| b == b'e' || b == b'E') {
+        i += 1;
+        if bytes.get(i).is_some_and(|&b| b == b'+' || b == b'-') {
+            i += 1;
+        }
+        let exp_start = i;
+        while bytes.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+        if i == exp_start {
+            return false;
+        }
+    }
+    i == bytes.len()
 }
 
 fn require_bool(value: serde_json::Value, name: &str) -> Result<bool> {
@@ -450,5 +500,56 @@ mod tests {
         assert!(
             crate::services::ddb::parse_item_json(r#"{"id": 12345678901234567890123}"#).is_err()
         );
+    }
+
+    #[test]
+    fn typed_attr_rejects_multi_key_descriptors_and_non_finite_numbers() {
+        assert!(
+            crate::services::ddb::parse_item_json(
+                r#"{"pk": {"S": "a"}, "nested": {"M": {"bad": {"S": "x", "N": "1"}}}}"#
+            )
+            .is_err()
+        );
+        for bad in ["NaN", "inf", "-inf", "infinity", "1e", ""] {
+            let input = format!(r#"{{"n": {{"N": "{bad}"}}}}"#);
+            assert!(
+                crate::services::ddb::parse_item_json(&input).is_err(),
+                "{bad} should be rejected"
+            );
+        }
+        assert!(crate::services::ddb::parse_item_json(r#"{"n": {"N": "-12.34e+5"}}"#).is_ok());
+    }
+
+    #[test]
+    fn page_limit_is_omitted_when_filter_is_set() {
+        let with_filter = crate::cli::DdbExpressionArgs {
+            filter: Some("active = :t".to_owned()),
+            limit: Some(1),
+            names: None,
+            values: None,
+        };
+        assert_eq!(crate::services::ddb::page_limit(&with_filter), None);
+
+        let without_filter = crate::cli::DdbExpressionArgs {
+            filter: None,
+            limit: Some(5),
+            names: None,
+            values: None,
+        };
+        assert_eq!(crate::services::ddb::page_limit(&without_filter), Some(5));
+    }
+
+    #[test]
+    fn item_to_json_sorts_keys_deterministically() {
+        let item = crate::services::ddb::parse_item_json(r#"{"z": "1", "a": "2", "m": "3"}"#)
+            .expect("parses");
+        let obj = crate::services::ddb::item_to_json(&item);
+        let keys = obj
+            .as_object()
+            .expect("object")
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(keys, vec!["a", "m", "z"]);
     }
 }
